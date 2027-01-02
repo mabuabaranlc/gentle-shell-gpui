@@ -11,6 +11,7 @@ use pi_rpc::remote::RemoteSession;
 use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
+use super::message::Message;
 use super::view;
 use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
@@ -126,12 +127,17 @@ pub(super) struct Backend {
     /// Its last stderr lines, shown when it exits.
     pub(super) stderr: VecDeque<String>,
     /// Sent once the backend is up (`--prompt`).
-    pub(super) pending_prompt: Option<String>,
+    pub(super) pending_prompt: Option<Message>,
+    /// The conversation it is for ([`super::SessionView::conversation`]).
+    pub(super) prompt_for: u64,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
     /// The file the current start is resuming, kept after `pending_session` is
     /// taken until the launch succeeds (`session_file` takes over) or fails.
     pub(super) launching_session: Option<PathBuf>,
+    /// This computer's server was asked to run its agent, and hasn't said in
+    /// which session yet ([`super::SessionView::opening_here`]).
+    pub(super) opening: bool,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// How far its last start got, for the diagnostics.
@@ -179,9 +185,11 @@ impl Backend {
             after_setup: false,
             version: None,
             stderr: VecDeque::new(),
-            pending_prompt: prompt,
+            pending_prompt: prompt.map(Message::from),
+            prompt_for: 0,
             pending_session: None,
             launching_session: None,
+            opening: false,
             restart_pending: false,
             startup: Default::default(),
             preload: Preload::Off,
@@ -200,6 +208,8 @@ pub(super) struct ModelInfo {
     pub(super) name: String,
     pub(super) context_window: u64,
     pub(super) reasoning: bool,
+    /// The efforts it takes (`reasoning` and `thinkingLevelMap`).
+    pub(super) thinking_levels: Vec<&'static str>,
     /// `input` lists `"image"` (assumed when Pi does not say).
     pub(super) images: bool,
     /// `$input/$output` per million tokens; `None` without a price.
@@ -207,6 +217,12 @@ pub(super) struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// Whether both are the same model, whatever else a catalog read again
+    /// says of it.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.id == other.id
+    }
+
     pub(super) fn parse(value: &Value) -> Option<Self> {
         let id = value["id"].as_str()?;
         if id == "unknown" {
@@ -218,6 +234,7 @@ impl ModelInfo {
             name: value["name"].as_str().unwrap_or(id).to_string(),
             context_window: value["contextWindow"].as_u64().unwrap_or(0),
             reasoning: value["reasoning"].as_bool().unwrap_or(false),
+            thinking_levels: gentle_core::profiles::thinking_levels(value),
             images: value["input"]
                 .as_array()
                 .is_none_or(|input| input.iter().any(|kind| kind == "image")),
@@ -227,6 +244,27 @@ impl ModelInfo {
                     value["cost"]["output"].as_f64().unwrap_or(0.),
                 )
             }),
+        })
+    }
+}
+
+/// A provider whose program is on the session's machine and whose models its
+/// server couldn't list.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MissingModels {
+    pub(super) provider: String,
+    pub(super) why: String,
+    /// Signing in is what it lacks.
+    pub(super) sign_in: bool,
+}
+
+impl MissingModels {
+    pub(super) fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            provider: value["provider"].as_str()?.to_string(),
+            why: value["why"].as_str()?.to_string(),
+            // An older server only gives the command that does it.
+            sign_in: value["signIn"] == true || value["command"].is_string(),
         })
     }
 }
@@ -264,6 +302,20 @@ impl Provisional {
     }
 }
 
+/// The agent reading its `models.json` again for the model picker: it
+/// answers `get_available_models` from what it last read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum ModelsReload {
+    #[default]
+    Idle,
+    /// The picker opened; asked once the agent can take it.
+    Wanted,
+    /// Asked as `id`, by which the tab knows its answer from another
+    /// client's. `again`: the picker opened once more since, maybe after the
+    /// agent had read the file.
+    Asked { id: u64, again: bool },
+}
+
 /// The session's model, the ones it can switch to, and its thinking level.
 pub(super) struct Models {
     pub(super) current: Option<ModelInfo>,
@@ -272,8 +324,14 @@ pub(super) struct Models {
     /// Agent-home default reported by this backend's Desktop channel.
     pub(super) default: Option<String>,
     pub(super) available: Vec<ModelInfo>,
+    /// As read with `available`; none from an older server.
+    pub(super) missing: Vec<MissingModels>,
+    /// As read with `available`: its server still asks other agents for
+    /// theirs. An older one doesn't say it.
+    pub(super) loading_more: bool,
     /// `get_available_models` answered since the backend started.
     pub(super) loaded: bool,
+    pub(super) reload: ModelsReload,
     /// Bumped whenever `available` is replaced or the default changes.
     pub(super) rev: u64,
     pub(super) thinking: String,
@@ -289,13 +347,34 @@ impl Default for Models {
             provisional: Provisional::Off,
             default: None,
             available: Vec::new(),
+            missing: Vec::new(),
+            loading_more: false,
             loaded: false,
+            reload: ModelsReload::Idle,
             rev: 0,
             thinking: "off".into(),
             thinking_levels: DEFAULT_THINKING_LEVELS
                 .iter()
                 .map(|l| l.to_string())
                 .collect(),
+        }
+    }
+}
+
+impl Models {
+    /// The efforts to choose from, low to high. A model of Claude or
+    /// Antigravity says its own: the levels last read can be another model's.
+    pub(super) fn efforts(&self) -> Vec<String> {
+        let theirs = self.current.as_ref().filter(|model| {
+            gentle_core::profiles::RUN_AGENT_PROVIDERS.contains(&model.provider.as_str())
+        });
+        match theirs {
+            Some(model) => model
+                .thinking_levels
+                .iter()
+                .map(|l| l.to_string())
+                .collect(),
+            None => self.thinking_levels.clone(),
         }
     }
 }
@@ -369,6 +448,11 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
+    /// In Unix milliseconds, as a server says when a question came: an
+    /// `Instant` stops while the computer sleeps.
+    pub(super) asked_at: u64,
+    /// Whether `asked_at` is when it came, not when this tab got to it.
+    pub(super) known: bool,
 }
 
 /// What extensions put on screen through UI requests.
@@ -376,6 +460,12 @@ pub(super) struct Dialog {
 pub(super) struct ExtensionUi {
     /// Dialogs waiting for an answer; the front one shows.
     pub(super) dialogs: VecDeque<Dialog>,
+    /// When the ones a reconnection took away came, by id, and whether that is
+    /// known: it asks again those still open.
+    pub(super) asked_before: HashMap<String, (u64, bool)>,
+    /// Something came after what the tab attached to: a question from here
+    /// on is a new one. Until then it was already waiting there.
+    pub(super) live: bool,
     pub(super) statuses: BTreeMap<String, String>,
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).
@@ -395,8 +485,12 @@ pub(super) struct TurnActivity {
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
+    /// The helpers being launched, until they are listed.
+    pub(super) launches: gentle_core::command_center::Launches,
     /// Helpers (`gentle-agents` widget).
     pub(super) agents: Option<gentle_core::activity::Activity>,
+    /// The ones of `run_agent`, in a widget of their own.
+    pub(super) run_agents: pi_rpc::extensions::RunAgents,
 }
 
 /// The task list, and how its view folds and moves (see [`view`] for the
@@ -707,6 +801,8 @@ pub(in crate::features::session) mod desktop {
         /// rewritten from one.
         covered: Option<u64>,
         step: Step,
+        /// The last probe ended with no answer: nothing asks again by itself.
+        gave_up: bool,
         /// Bumped per request, so an old timer cannot abandon a newer one.
         generation: u64,
         /// A gap arrived while a permission request was in flight: one
@@ -735,6 +831,8 @@ pub(in crate::features::session) mod desktop {
         review: review::Review,
         /// The composer's voice dictation (`voice_*` and `voice_update`).
         voice: voice::Voice,
+        /// A turn of this backend ended: it had the chance to tell its limits.
+        turn_ended: bool,
     }
 
     impl Default for Desktop {
@@ -752,6 +850,7 @@ pub(in crate::features::session) mod desktop {
                 snapshot: None,
                 covered: None,
                 step: Step::Idle,
+                gave_up: false,
                 generation: 0,
                 pending_resync: false,
                 supervision: supervision::Agents::default(),
@@ -766,6 +865,7 @@ pub(in crate::features::session) mod desktop {
                 output: output::Output::default(),
                 review: review::Review::default(),
                 voice: voice::Voice::default(),
+                turn_ended: false,
             }
         }
 
@@ -779,6 +879,7 @@ pub(in crate::features::session) mod desktop {
             self.snapshot = None;
             self.covered = None;
             self.step = Step::Idle;
+            self.gave_up = false;
             self.generation += 1;
             self.pending_resync = false;
             self.supervision.reset();
@@ -793,6 +894,15 @@ pub(in crate::features::session) mod desktop {
             self.output.reset();
             self.review.reset();
             self.voice.reset();
+            self.turn_ended = false;
+        }
+
+        pub(in crate::features::session) fn turn_ended(&self) -> bool {
+            self.turn_ended
+        }
+
+        pub(in crate::features::session) fn set_turn_ended(&mut self) {
+            self.turn_ended = true;
         }
 
         /// The backend is ready and Pi listed (or did not list) the extension's
@@ -806,6 +916,7 @@ pub(in crate::features::session) mod desktop {
                 // Already probing, ready, or known unusable on this backend.
                 return Applied::default();
             }
+            self.gave_up = false;
             if !registered {
                 self.step = Step::Unavailable;
                 self.missing_extension = true;
@@ -818,6 +929,17 @@ pub(in crate::features::session) mod desktop {
                 sends: self.issue(DesktopMethod::Capabilities, Step::Capabilities),
                 report: None,
             }
+        }
+
+        /// Pi refused to list its commands: whether the extension is there won't
+        /// be known, so it isn't asked.
+        pub(in crate::features::session) fn not_listed(&mut self) {
+            self.gave_up = self.step == Step::Idle;
+        }
+
+        /// Whether what this backend offers is unknown and stays so.
+        pub(in crate::features::session) fn gave_up(&self) -> bool {
+            self.gave_up && self.step == Step::Idle && self.capabilities.is_none()
         }
 
         /// Pi answered the outer `prompt`. Only `handled` means the request was
@@ -947,14 +1069,18 @@ pub(in crate::features::session) mod desktop {
                     | Some(DesktopMethod::VoiceInstall)
                     | Some(DesktopMethod::VoiceStart)
                     | Some(DesktopMethod::VoiceStop)
-                    | Some(DesktopMethod::VoiceCancel) => Applied::default(),
+                    | Some(DesktopMethod::VoiceCancel)
+                    | Some(DesktopMethod::VoiceSettings)
+                    | Some(DesktopMethod::VoiceSetSettings)
+                    | Some(DesktopMethod::VoiceTestStart)
+                    | Some(DesktopMethod::VoiceTestStop) => Applied::default(),
                     None => Applied::default(),
                 },
                 Ok(Some(DesktopRecord::Event(event))) => {
                     self.covered = Some(event.seq);
                     self.sections.apply_event(&event);
-                    // `telemetry_changed` belongs to the reads slice, which
-                    // stores the policy its screen re-renders from.
+                    // `telemetry_changed` and `voice_microphone` belong to the
+                    // reads slice, which keeps what their screens re-render from.
                     self.reads.apply_event(&event);
                     Applied::default()
                 }
@@ -1002,7 +1128,6 @@ pub(in crate::features::session) mod desktop {
             self.covered
         }
 
-        #[cfg(test)]
         pub(in crate::features::session) fn step(&self) -> Step {
             self.step
         }
@@ -1307,6 +1432,19 @@ pub(in crate::features::session) mod desktop {
             self.config.session_profile()
         }
 
+        /// The profile the composer shows. `None` when Gentle Shell can't
+        /// tell it here, or there are no profiles to choose from.
+        pub(in crate::features::session) fn routed_profile(
+            &self,
+        ) -> Option<config::RoutedProfile<'_>> {
+            if self.config_support() == ConfigSupport::Unavailable {
+                return None;
+            }
+            self.config.routed_profile().filter(|routed| {
+                *routed != config::RoutedProfile::Unset || self.sections.has_profiles()
+            })
+        }
+
         /// Record a binding made or cleared outside `apply_profile`.
         pub(in crate::features::session) fn set_session_profile(
             &mut self,
@@ -1424,6 +1562,16 @@ pub(in crate::features::session) mod desktop {
             self.reads.pump(&mut self.session)
         }
 
+        /// The session a switch asked for and not answered yet goes to.
+        pub(in crate::features::session) fn switching(&self) -> Option<&str> {
+            self.reads.switching()
+        }
+
+        /// Withdraw the switches not sent yet.
+        pub(in crate::features::session) fn drop_switches(&mut self) {
+            self.reads.drop_switches();
+        }
+
         /// The delay after a `session_switching` answer is over.
         pub(in crate::features::session) fn reads_release(&mut self) {
             self.reads.release();
@@ -1519,10 +1667,21 @@ pub(in crate::features::session) mod desktop {
             self.reads.take_telemetry_event()
         }
 
+        /// The last pushed `voice_microphone` state, once, if one arrived.
+        pub(in crate::features::session) fn take_voice_microphone_event(
+            &mut self,
+        ) -> Option<pi_rpc::desktop_rpc::VoiceMicrophoneUpdate> {
+            self.reads.take_voice_microphone_event()
+        }
+
         /// Gentle Shell's session sections, as the last reads and events left
         /// them; `None`-filled until a read carried them.
         pub(in crate::features::session) fn sections(&self) -> &sections::Sections {
             &self.sections
+        }
+
+        pub(in crate::features::session) fn sections_mut(&mut self) -> &mut sections::Sections {
+            &mut self.sections
         }
 
         /// Whether the session sections moved since the last call.
@@ -1795,6 +1954,7 @@ pub(in crate::features::session) mod desktop {
         fn abandon(&mut self) {
             self.session.abandon();
             self.step = Step::Idle;
+            self.gave_up = true;
             self.generation += 1;
             // Nothing pumps the config or read queues until the channel is
             // probed again, so their waiting tickets are answered now.
@@ -1864,6 +2024,7 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) mode: Option<PermissionMode>,
             pub(in crate::features::session) default_mode: Option<PermissionMode>,
             pub(in crate::features::session) persisted: Option<bool>,
+            pub(in crate::features::session) folder_edits: bool,
         }
 
         /// The one pending `set_permission_mode` intent: the mode and persist
@@ -1992,6 +2153,9 @@ pub(in crate::features::session) mod desktop {
             capabilities: Option<Capabilities>,
             confirmed: Confirmed,
             requested: Option<Requested>,
+            /// The last mode picked while another request held the session's
+            /// single slot: [`Self::resume`] sends it.
+            waiting: Option<Requested>,
             /// Bumped per request, so an old timer cannot drop a newer one.
             generation: u64,
             /// The live state was fetched once for this backend.
@@ -2010,6 +2174,7 @@ pub(in crate::features::session) mod desktop {
                     capabilities: None,
                     confirmed: Confirmed::default(),
                     requested: None,
+                    waiting: None,
                     generation: 0,
                     seeded: false,
                 }
@@ -2106,7 +2271,8 @@ pub(in crate::features::session) mod desktop {
 
             /// Request a permission mode change. `persist` is `None` to let the
             /// server default it to `false`; the confirmed state moves only when
-            /// the server answers. Consent is the caller's concern.
+            /// the server answers. Consent is the caller's concern. While
+            /// another request holds the session's single slot, it waits.
             pub(in crate::features::session) fn set_permission_mode(
                 &mut self,
                 session: &mut DesktopSession,
@@ -2125,6 +2291,11 @@ pub(in crate::features::session) mod desktop {
                         ..Applied::default()
                     };
                 }
+                if session.pending().is_some() {
+                    self.waiting = Some(Requested { mode, persist });
+                    return Applied::default();
+                }
+                self.waiting = None;
                 let request = match session.issue_set_permission_mode(mode, persist) {
                     Ok(request) => request,
                     Err(error) => return self.failure(error),
@@ -2137,6 +2308,22 @@ pub(in crate::features::session) mod desktop {
                         generation: self.generation,
                     }],
                     report: None,
+                }
+            }
+
+            /// Send the mode that waited for the shared slot, once it is free.
+            pub(in crate::features::session) fn resume(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
+                if session.pending().is_some() {
+                    return Applied::default();
+                }
+                match self.waiting.take() {
+                    Some(Requested { mode, persist }) => {
+                        self.set_permission_mode(session, mode, persist)
+                    }
+                    None => Applied::default(),
                 }
             }
 
@@ -2240,13 +2427,27 @@ pub(in crate::features::session) mod desktop {
             /// The backend was replaced or exited: nothing it said or numbered
             /// applies. Request ids keep advancing, so a late answer can never
             /// match a new request.
-            pub(in crate::features::session) fn reset(&mut self, session: &mut DesktopSession) {
+            pub(in crate::features::session) fn reset(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
                 session.reset();
                 self.capabilities = None;
                 self.confirmed = Confirmed::default();
                 self.requested = None;
                 self.generation += 1;
                 self.seeded = false;
+                self.drop_waiting()
+            }
+
+            /// Another agent or conversation took the place of the one the
+            /// mode that waits was chosen in: it is reported, as it was never
+            /// sent.
+            pub(in crate::features::session) fn drop_waiting(&mut self) -> Applied {
+                Applied {
+                    report: self.waiting.take().map(|_| Report::NotReady),
+                    ..Applied::default()
+                }
             }
 
             /// Whether the peer offers `method`. Without capabilities nothing
@@ -2279,6 +2480,7 @@ pub(in crate::features::session) mod desktop {
             fn apply_get(&mut self, response: DesktopResponse) -> Applied {
                 match response.permission_mode() {
                     Ok(state) => {
+                        self.confirmed.folder_edits = response.folder_edits();
                         self.confirmed.mode = Some(state.mode);
                         self.confirmed.default_mode = Some(state.default_mode);
                         Applied::default()
@@ -2315,6 +2517,7 @@ pub(in crate::features::session) mod desktop {
                             mode: Some(result.mode),
                             default_mode: Some(result.default_mode),
                             persisted: Some(result.persisted),
+                            folder_edits: false,
                         };
                         match result.persist_error {
                             Some(error) => Applied {
@@ -2359,6 +2562,7 @@ pub(in crate::features::session) mod desktop {
                             mode: Some(change.mode),
                             default_mode: Some(change.default_mode),
                             persisted: Some(change.persisted),
+                            folder_edits: event.data["folder_edits"] == true,
                         };
                         Applied::default()
                     }
@@ -2487,19 +2691,23 @@ pub(in crate::features::session) mod desktop {
             }
         }
 
+        /// Only a timeout allows a later full update to stand in for the seed.
+        /// A rejection keeps the legacy source; neither failure loops on retries.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ListSeed {
+            Needed,
+            Ready,
+            TimedOut,
+            Rejected,
+        }
+
         /// The structured subagent and job state, plus the one pending cancel.
         pub(in crate::features::session) struct Agents {
             capabilities: Option<Capabilities>,
             subagents: Vec<DesktopAgent>,
             jobs: Vec<DesktopJob>,
-            /// A valid `list_subagents`/`agents_update` arrived for this backend.
-            subagents_fetched: bool,
-            /// A valid `list_jobs`/`jobs_update` arrived for this backend.
-            jobs_fetched: bool,
-            /// `list_subagents` failed once: stop retrying, keep the legacy widget.
-            subagents_unavailable: bool,
-            /// `list_jobs` failed once: stop retrying, keep `details.gentleJobs`.
-            jobs_unavailable: bool,
+            subagents_seed: ListSeed,
+            jobs_seed: ListSeed,
             /// The cancel request in flight, if any.
             pending_cancel: Option<CancelTarget>,
             /// Bumped per request, so an old timer cannot drop a newer one.
@@ -2518,10 +2726,8 @@ pub(in crate::features::session) mod desktop {
                     capabilities: None,
                     subagents: Vec::new(),
                     jobs: Vec::new(),
-                    subagents_fetched: false,
-                    jobs_fetched: false,
-                    subagents_unavailable: false,
-                    jobs_unavailable: false,
+                    subagents_seed: ListSeed::Needed,
+                    jobs_seed: ListSeed::Needed,
                     pending_cancel: None,
                     generation: 0,
                 }
@@ -2554,12 +2760,13 @@ pub(in crate::features::session) mod desktop {
             /// Whether the structured subagent list is the preferred source
             /// (the peer offers it and a list has arrived).
             pub(in crate::features::session) fn subagents_ready(&self) -> bool {
-                self.supports(DesktopMethod::ListSubagents) && self.subagents_fetched
+                self.supports(DesktopMethod::ListSubagents)
+                    && self.subagents_seed == ListSeed::Ready
             }
 
             /// Whether the structured job list is the preferred source.
             pub(in crate::features::session) fn jobs_ready(&self) -> bool {
-                self.supports(DesktopMethod::ListJobs) && self.jobs_fetched
+                self.supports(DesktopMethod::ListJobs) && self.jobs_seed == ListSeed::Ready
             }
 
             /// Whether `cancel_subagent` is offered by the peer.
@@ -2591,15 +2798,11 @@ pub(in crate::features::session) mod desktop {
                     return Applied::default();
                 }
                 if self.supports(DesktopMethod::ListSubagents)
-                    && !self.subagents_fetched
-                    && !self.subagents_unavailable
+                    && self.subagents_seed == ListSeed::Needed
                 {
                     return self.issue_list(session, DesktopMethod::ListSubagents);
                 }
-                if self.supports(DesktopMethod::ListJobs)
-                    && !self.jobs_fetched
-                    && !self.jobs_unavailable
-                {
+                if self.supports(DesktopMethod::ListJobs) && self.jobs_seed == ListSeed::Needed {
                     return self.issue_list(session, DesktopMethod::ListJobs);
                 }
                 Applied::default()
@@ -2634,7 +2837,7 @@ pub(in crate::features::session) mod desktop {
                 if handled || generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
-                self.rollback(session);
+                self.rollback(session, ListSeed::Rejected);
                 Applied {
                     sends: Vec::new(),
                     report: Some(Report::Failure(DesktopRpcError::UnexpectedDisposition {
@@ -2679,10 +2882,8 @@ pub(in crate::features::session) mod desktop {
                     // re-seed once the channel resyncs. The record was already
                     // accepted, so it must not be accepted again.
                     Err(DesktopRpcError::OutOfOrderSequence { .. }) => {
-                        self.subagents_fetched = false;
-                        self.jobs_fetched = false;
-                        self.subagents_unavailable = false;
-                        self.jobs_unavailable = false;
+                        self.subagents_seed = ListSeed::Needed;
+                        self.jobs_seed = ListSeed::Needed;
                         Applied {
                             sends: Vec::new(),
                             report: Some(Report::OutOfOrderSequence),
@@ -2710,7 +2911,7 @@ pub(in crate::features::session) mod desktop {
                     session.pending().map(|(_, method)| method),
                     Some(DesktopMethod::CancelSubagent) | Some(DesktopMethod::CancelJob)
                 );
-                self.rollback(session);
+                self.rollback(session, ListSeed::TimedOut);
                 Applied {
                     sends: Vec::new(),
                     report: was_cancel.then_some(Report::Timeout),
@@ -2723,10 +2924,8 @@ pub(in crate::features::session) mod desktop {
                 self.capabilities = None;
                 self.subagents.clear();
                 self.jobs.clear();
-                self.subagents_fetched = false;
-                self.jobs_fetched = false;
-                self.subagents_unavailable = false;
-                self.jobs_unavailable = false;
+                self.subagents_seed = ListSeed::Needed;
+                self.jobs_seed = ListSeed::Needed;
                 self.pending_cancel = None;
                 self.generation += 1;
             }
@@ -2819,12 +3018,11 @@ pub(in crate::features::session) mod desktop {
                 match response.list_subagents() {
                     Ok(list) => {
                         self.subagents = list.agents;
-                        self.subagents_fetched = true;
-                        self.subagents_unavailable = false;
+                        self.subagents_seed = ListSeed::Ready;
                         Applied::default()
                     }
                     Err(_) => {
-                        self.subagents_unavailable = true;
+                        self.subagents_seed = ListSeed::Rejected;
                         Applied::default()
                     }
                 }
@@ -2834,12 +3032,11 @@ pub(in crate::features::session) mod desktop {
                 match response.list_jobs() {
                     Ok(list) => {
                         self.jobs = list.jobs;
-                        self.jobs_fetched = true;
-                        self.jobs_unavailable = false;
+                        self.jobs_seed = ListSeed::Ready;
                         Applied::default()
                     }
                     Err(_) => {
-                        self.jobs_unavailable = true;
+                        self.jobs_seed = ListSeed::Rejected;
                         Applied::default()
                     }
                 }
@@ -2913,8 +3110,8 @@ pub(in crate::features::session) mod desktop {
             /// An `agents_update`/`jobs_update` event, applied only when the peer
             /// advertised that exact name. Foreign names and unadvertised events
             /// never touch the lists. The event is a full bounded projection, so
-            /// it replaces the list (missing ids drop) but never marks it
-            /// fetched: only the full `list_subagents`/`list_jobs` seed does.
+            /// it replaces the list (missing ids drop). Only an update after
+            /// a timeout can replace the initial seed, never a pre-seed event.
             fn apply_event(&mut self, event: DesktopEvent) -> Applied {
                 match event.event.as_str() {
                     AGENTS_UPDATE => {
@@ -2924,6 +3121,9 @@ pub(in crate::features::session) mod desktop {
                         match event.agents_update() {
                             Ok(list) => {
                                 self.subagents = list.agents;
+                                if self.subagents_seed == ListSeed::TimedOut {
+                                    self.subagents_seed = ListSeed::Ready;
+                                }
                                 Applied::default()
                             }
                             Err(error) => Applied {
@@ -2939,6 +3139,9 @@ pub(in crate::features::session) mod desktop {
                         match event.jobs_update() {
                             Ok(list) => {
                                 self.jobs = list.jobs;
+                                if self.jobs_seed == ListSeed::TimedOut {
+                                    self.jobs_seed = ListSeed::Ready;
+                                }
                                 Applied::default()
                             }
                             Err(error) => Applied {
@@ -2953,15 +3156,15 @@ pub(in crate::features::session) mod desktop {
 
             /// Drop the request in flight and the intent behind it. The
             /// generation moves, so a late timer or disposition is stale.
-            fn rollback(&mut self, session: &mut DesktopSession) {
+            fn rollback(&mut self, session: &mut DesktopSession, failure: ListSeed) {
                 let method = session.pending().map(|(_, method)| method);
                 session.abandon();
                 match method {
                     Some(DesktopMethod::CancelSubagent) | Some(DesktopMethod::CancelJob) => {
                         self.pending_cancel = None;
                     }
-                    Some(DesktopMethod::ListSubagents) => self.subagents_unavailable = true,
-                    Some(DesktopMethod::ListJobs) => self.jobs_unavailable = true,
+                    Some(DesktopMethod::ListSubagents) => self.subagents_seed = failure,
+                    Some(DesktopMethod::ListJobs) => self.jobs_seed = failure,
                     _ => {}
                 }
                 self.generation += 1;
@@ -3424,8 +3627,10 @@ pub(in crate::features::session) mod desktop {
             }
 
             /// The pending timeout for `generation` fired. The request is
-            /// dropped and the timeout is reported rather than disappearing
-            /// silently.
+            /// dropped and the snapshot keeps the timeout, for the Usage
+            /// screen. Only a refresh, which the user asked for, also reports
+            /// it: the tab asks for the first read by itself, and an agent that
+            /// is still starting answers late.
             pub(in crate::features::session) fn expire(
                 &mut self,
                 session: &mut DesktopSession,
@@ -3434,10 +3639,13 @@ pub(in crate::features::session) mod desktop {
                 if generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
+                let asked = session
+                    .pending()
+                    .is_some_and(|(_, method)| method == DesktopMethod::RefreshSubscriptionUsage);
                 self.rollback(session);
                 self.report = Some(Report::Timeout);
                 Applied {
-                    report: Some(Report::Timeout),
+                    report: asked.then_some(Report::Timeout),
                     ..Applied::default()
                 }
             }
@@ -4128,6 +4336,16 @@ pub(in crate::features::session) mod desktop {
             }
         }
 
+        /// The profile a session routes with.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(in crate::features::session) enum RoutedProfile<'a> {
+            /// Chosen for this session.
+            Chosen(&'a str),
+            /// It comes from the repository or the default.
+            Inherited(&'a str),
+            Unset,
+        }
+
         /// One queued request.
         #[derive(Debug)]
         enum Op {
@@ -4226,6 +4444,22 @@ pub(in crate::features::session) mod desktop {
                     return self.binding.as_ref()?.explicit_profile();
                 }
                 self.session_profile.as_deref()
+            }
+
+            /// The profile this session routes with and whether it was chosen
+            /// for it; `None` while Gentle Shell hasn't said. Without
+            /// `get_profile_binding` only a binding this channel saw is
+            /// known: an inherited profile isn't told.
+            pub(in crate::features::session) fn routed_profile(&self) -> Option<RoutedProfile<'_>> {
+                if !self.offers(DesktopMethod::GetProfileBinding) {
+                    return self.session_profile.as_deref().map(RoutedProfile::Chosen);
+                }
+                let binding = self.binding.as_ref()?;
+                Some(match (binding.explicit_profile(), &binding.profile) {
+                    (Some(profile), _) => RoutedProfile::Chosen(profile),
+                    (None, Some(profile)) => RoutedProfile::Inherited(profile),
+                    (None, None) => RoutedProfile::Unset,
+                })
             }
 
             /// Whether the peer clears the binding itself
@@ -4388,7 +4622,18 @@ pub(in crate::features::session) mod desktop {
                 if generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
+                let read = matches!(
+                    session.pending(),
+                    Some((
+                        _,
+                        DesktopMethod::GetConfig | DesktopMethod::GetProfileBinding
+                    ))
+                );
                 self.rollback(session, ConfigOutcome::Failed(ConfigFailure::Timeout));
+                if read {
+                    // The screen that asked says it, and offers to try again.
+                    return Applied::default();
+                }
                 report(Report::Timeout)
             }
 
@@ -5346,6 +5591,37 @@ mod tests {
     }
 
     #[test]
+    fn permission_folder_edits_follow_reattach_and_same_mode_events() {
+        let (mut permission, mut session) = permission_ready(&["permission_mode_changed"]);
+        let applied = permission.get_permission_mode(&mut session);
+        let id = applied.sends[0].request.request_id();
+        let data = json!({"mode": "normal", "default_mode": "normal", "folder_edits": true});
+        permission.apply(&mut session, &desktop_widget(set_mode_lines(id, data)));
+        assert!(permission.confirmed().folder_edits);
+
+        // Picking the checked row must still send the explicit choice.
+        let applied =
+            permission.set_permission_mode(&mut session, PermissionMode::Normal, Some(true));
+        let request = &applied.sends[0].request;
+        assert_eq!(request.method(), DesktopMethod::SetPermissionMode);
+        assert!(permission.confirmed().folder_edits);
+
+        for (seq, allowed) in [(1, false), (2, true)] {
+            let mut change = permission_change("normal", "normal", "normal", false);
+            change["source"] = json!("external");
+            if allowed {
+                change["folder_edits"] = json!(true);
+            }
+            let widget = desktop_widget(permission_event_lines(seq, change));
+            permission.apply(&mut session, &widget);
+            assert_eq!(permission.confirmed().folder_edits, allowed);
+            assert_eq!(permission.confirmed().mode, Some(PermissionMode::Normal));
+        }
+        permission.reset(&mut session);
+        assert!(!permission.confirmed().folder_edits);
+    }
+
+    #[test]
     fn permission_set_success_confirms_server_state() {
         let (mut permission, mut session) = permission_ready(&["permission_mode_changed"]);
 
@@ -5621,23 +5897,54 @@ mod tests {
     }
 
     #[test]
-    fn permission_refuses_a_second_request_while_one_is_in_flight() {
+    fn permission_chosen_behind_a_request_goes_next_and_the_last_one_wins() {
         let (mut permission, mut session) = permission_ready(&["permission_mode_changed"]);
+        let choose = |permission: &mut Permission, session: &mut DesktopSession, mode| {
+            permission.set_permission_mode(session, mode, Some(true))
+        };
 
-        let first = permission.set_permission_mode(&mut session, PermissionMode::Yolo, None);
+        let first = choose(&mut permission, &mut session, PermissionMode::Yolo);
         assert_eq!(first.sends.len(), 1);
-
-        let second = permission.set_permission_mode(&mut session, PermissionMode::Normal, None);
-        assert!(second.sends.is_empty());
-        assert!(matches!(second.report, Some(PermissionReport::Failure(_))));
-        // The first intent is intact and still pending.
+        for mode in [PermissionMode::Auto, PermissionMode::Normal] {
+            let next = choose(&mut permission, &mut session, mode);
+            assert!(next.sends.is_empty() && next.report.is_none());
+        }
+        // The first intent is intact, and nothing goes out before its answer.
         assert_eq!(
-            permission.requested(),
-            Some(permission::Requested {
-                mode: PermissionMode::Yolo,
-                persist: None,
-            })
+            permission.requested().map(|asked| asked.mode),
+            Some(PermissionMode::Yolo)
         );
+        assert!(permission.resume(&mut session).sends.is_empty());
+
+        let id = first.sends[0].request.request_id().to_string();
+        let answer = set_mode_lines(&id, set_result("yolo", "yolo", true, true));
+        permission.apply(&mut session, &desktop_widget(answer));
+        let next = permission.resume(&mut session);
+        let payload: Value = serde_json::from_str(next.sends[0].request.payload()).unwrap();
+        assert_eq!(
+            payload["params"],
+            json!({"mode": "normal", "persist": true})
+        );
+        assert!(permission.resume(&mut session).sends.is_empty(), "once");
+
+        // One that goes out at once leaves none behind.
+        session.abandon();
+        let asked = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        choose(&mut permission, &mut session, PermissionMode::Yolo);
+        let answer = desktop_widget(snapshot_lines(asked.request_id(), 1));
+        session.accept(&answer).unwrap();
+        let direct = choose(&mut permission, &mut session, PermissionMode::Normal);
+        assert_eq!(direct.sends.len(), 1);
+        session.abandon();
+        assert!(permission.resume(&mut session).sends.is_empty());
+
+        // One that waits is for the agent it was chosen in.
+        let _ = session.issue(DesktopMethod::GetSnapshot);
+        choose(&mut permission, &mut session, PermissionMode::SuperYolo);
+        let dropped = permission.reset(&mut session);
+        assert_eq!(dropped.report, Some(PermissionReport::NotReady));
+        permission.set_capabilities(permission_capabilities(&["set_permission_mode"], &[]));
+        assert!(permission.resume(&mut session).sends.is_empty());
     }
 
     #[test]
@@ -6143,6 +6450,75 @@ mod tests {
         assert_eq!(supervision.subagents().len(), 1);
         assert_eq!(supervision.subagents()[0].id, "a1");
         assert_eq!(supervision.subagents()[0].status, "completed");
+    }
+
+    #[test]
+    fn supervision_timeout_needs_a_new_valid_advertised_projection() {
+        let (mut supervision, mut session) = supervision_ready();
+        let list = supervision.seed(&mut session).sends.remove(0);
+        let update = |seq| desktop_widget(agents_update_lines(seq, json!([agent_json("running")])));
+        supervision.apply(&mut session, &update(1));
+        supervision.expire(&mut session, list.generation);
+        assert!(!supervision.subagents_ready());
+        supervision.apply(&mut session, &update(1));
+        assert!(!supervision.subagents_ready());
+        let invalid = desktop_widget(agents_update_lines(2, json!([{}])));
+        supervision.apply(&mut session, &invalid);
+        assert!(!supervision.subagents_ready());
+        assert_eq!(supervision.subagents()[0].id, "a1");
+        supervision.apply(&mut session, &update(3));
+        assert!(supervision.subagents_ready());
+        assert!(!supervision.jobs_ready());
+
+        supervision.reset();
+        supervision.set_capabilities(supervision_capabilities(&["list_subagents"], &[]));
+        let list = supervision.seed(&mut session).sends.remove(0);
+        supervision.expire(&mut session, list.generation);
+        supervision.apply(&mut session, &update(4));
+        assert!(!supervision.subagents_ready());
+        assert!(supervision.subagents().is_empty());
+        assert!(supervision.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn supervision_rejected_lists_do_not_recover_from_updates() {
+        let (mut supervision, mut session) = supervision_ready();
+        let agents = supervision.seed(&mut session).sends.remove(0);
+        supervision.outer(&mut session, agents.generation, false);
+        let jobs = supervision.seed(&mut session).sends.remove(0);
+        let rejected = error_lines(
+            jobs.request.request_id(),
+            "unsupported_method",
+            "unsupported",
+        );
+        supervision.apply(&mut session, &desktop_widget(rejected));
+        supervision.apply(
+            &mut session,
+            &desktop_widget(agents_update_lines(1, json!([]))),
+        );
+        let update = desktop_widget(record(json!({
+            "schema": SCHEMA, "kind": "event", "seq": 2, "event": "jobs_update",
+            "data": {"jobs": [job_json("running")]},
+        })));
+        supervision.apply(&mut session, &update);
+        assert!(!supervision.subagents_ready());
+        assert!(!supervision.jobs_ready());
+        assert!(supervision.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn supervision_gap_forgets_a_list_timeout() {
+        let (mut supervision, mut session) = supervision_ready();
+        let list = supervision.seed(&mut session).sends.remove(0);
+        supervision.expire(&mut session, list.generation);
+        let update = |seq| desktop_widget(agents_update_lines(seq, json!([])));
+        session.accept(&update(1)).unwrap();
+        let gap = supervision.apply(&mut session, &update(3));
+        assert_eq!(gap.report, Some(SupervisionReport::OutOfOrderSequence));
+        supervision.apply(&mut session, &update(2));
+        assert!(!supervision.subagents_ready());
+        let next = supervision.seed(&mut session).sends.remove(0);
+        assert_eq!(next.request.method(), DesktopMethod::ListSubagents);
     }
 
     #[test]
@@ -7000,11 +7376,19 @@ mod tests {
                 .is_empty()
         );
 
-        // Its own timer drops the request and reports the timeout.
+        // Its own timer drops the request. The tab asked by itself, so only the
+        // Usage screen says it, not the conversation.
         let timed_out = subscription.expire(&mut session, generation);
         assert!(timed_out.sends.is_empty());
-        assert_eq!(timed_out.report, Some(SubscriptionReport::Timeout));
+        assert_eq!(timed_out.report, None);
         assert!(subscription.snapshot().error.is_some());
+        assert!(!subscription.snapshot().pending);
+
+        // The user's own refresh reports it.
+        let refreshed = subscription.refresh(&mut session);
+        let generation = refreshed.sends[0].generation;
+        let timed_out = subscription.expire(&mut session, generation);
+        assert_eq!(timed_out.report, Some(SubscriptionReport::Timeout));
 
         // A rejected outer prompt rolls back and reports a transport failure.
         let refreshed = subscription.refresh(&mut session);
@@ -8121,7 +8505,7 @@ mod tests {
         );
         assert!(desktop.take_config_outcomes().is_empty());
         let expired = desktop.config_expire(generation);
-        assert_eq!(expired.report, Some(ConfigReport::Timeout));
+        assert_eq!(expired.report, None, "the screen that asked says it");
         assert_eq!(
             desktop.take_config_outcomes(),
             vec![(ticket, ConfigOutcome::Failed(ConfigFailure::Timeout))]
@@ -8470,6 +8854,48 @@ mod tests {
             "data": {"profile": "fast", "mode": "session", "source": "desktop"},
         }))));
         assert_eq!(desktop.session_profile(), Some("fast"));
+    }
+
+    /// What the composer's chip says: the session's own profile, one it
+    /// inherits, and nothing while Gentle Shell can't tell or there is no
+    /// profile.
+    #[test]
+    fn the_routed_profile_says_when_it_is_inherited_and_never_guesses() {
+        use super::desktop::config::RoutedProfile;
+        let mut desktop = binding_ready();
+        assert_eq!(desktop.routed_profile(), None, "not read yet");
+        answer_config(
+            &mut desktop,
+            DesktopMethod::GetProfileBinding,
+            json!({"kind": "explicit", "profile": "fast", "origin": "session"}),
+        );
+        assert_eq!(
+            desktop.routed_profile(),
+            Some(RoutedProfile::Chosen("fast"))
+        );
+        for (seq, kind) in [(2, "inherited"), (3, "follow"), (4, "live")] {
+            let _ = desktop.config_apply(&binding_event(
+                seq,
+                json!({"kind": kind, "profile": "team", "origin": "repo", "source": "external"}),
+            ));
+            assert_eq!(
+                desktop.routed_profile(),
+                Some(RoutedProfile::Inherited("team")),
+                "{kind}"
+            );
+        }
+        // No profile, and none reported to choose from.
+        let _ = desktop.config_apply(&binding_event(
+            5,
+            json!({"kind": "inherited", "profile": null, "origin": null, "source": "external"}),
+        ));
+        assert_eq!(desktop.routed_profile(), None);
+
+        // An older Shell tells only what it applied here.
+        let mut older = apply_ready();
+        assert_eq!(older.routed_profile(), None);
+        older.set_session_profile(Some("deep".into()));
+        assert_eq!(older.routed_profile(), Some(RoutedProfile::Chosen("deep")));
     }
 
     /// A Gentle Shell 5.0.0 tab: the binding read, clear and event.

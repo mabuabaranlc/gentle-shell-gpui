@@ -22,6 +22,7 @@ use super::{CONTEXT, SessionView};
 use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
+use gentle_core::agent_help::Need;
 use gentle_core::input_style::InputStyle;
 use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
@@ -29,6 +30,7 @@ use gentle_core::transcript::steps::{self, LiveTitle, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
 
 mod activity;
+pub(crate) mod attach;
 mod cards;
 mod composer;
 mod dialogs;
@@ -42,6 +44,7 @@ mod path_menu;
 mod paths;
 mod permissions;
 mod plan_limits;
+mod profile_picker;
 mod rail;
 mod review;
 mod session_details;
@@ -51,13 +54,17 @@ mod todo_island;
 pub(super) mod todo_styles;
 mod transcript_list;
 mod voice;
+pub(crate) use voice::voice_confirm_card;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+pub(crate) use dialogs::{checkbox_box, checkbox_option, select_labels};
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::{PathLookup, ToolPath};
+#[cfg(test)]
+pub(super) use transcript_list::APPEAR_WINDOW;
 pub(super) use transcript_list::TranscriptList;
 use transcript_list::{GroupRow, HeaderKey, Prepared, Row, Tail};
 
@@ -130,8 +137,8 @@ fn composer_width(pane: f32, rem_size: Pixels, max: Option<Rems>) -> Pixels {
 /// The agent tab as one drop target: files dropped anywhere on it attach
 /// (S10), whoever dragged them.
 pub(super) const DROP_TARGET: &str = "session-drop-target";
-/// The veil the tab wears while files are dragged over it.
-pub(super) const DROP_VEIL: &str = "drop-veil";
+#[cfg(test)]
+pub(super) use attach::DROP_VEIL;
 
 /// Bring the Markdown rendered for `key` up to `shown` (the text as the
 /// conversation shows it, with `drawn` Mermaid diagrams as images),
@@ -218,8 +225,13 @@ pub(super) fn shown_markdown<'a>(
 
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
-    pub(super) fn busy(&self) -> bool {
-        self.transcript.running || self.live.pending.is_some()
+    pub(crate) fn busy(&self) -> bool {
+        self.in_turn() || self.live.pending.is_some()
+    }
+
+    /// Pi is in a turn, seen or not told of yet.
+    pub(crate) fn in_turn(&self) -> bool {
+        self.transcript.running || self.live.unseen.is_some()
     }
 
     /// Something the Stop button, ⌘. or Esc can stop: a turn or a `!command`.
@@ -231,6 +243,7 @@ impl SessionView {
     pub(super) fn turn_since(&self) -> Option<Instant> {
         self.live
             .turn
+            .or(self.live.unseen)
             .or_else(|| self.live.pending.as_ref().map(|p| p.since))
     }
 
@@ -292,6 +305,7 @@ impl SessionView {
             self.transcript.touch_all();
         }
         let dirty = self.transcript.take_dirty();
+        self.sync_last_said(dirty);
         if let Some(dirty) = dirty {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();
@@ -727,12 +741,7 @@ impl SessionView {
             }
             _ => {
                 column = column.child(
-                    TextView::new(state)
-                        .selectable(true)
-                        .on_link_click(links::on_link_click(cx.entity().downgrade()))
-                        .style(ui::prose_style())
-                        .list_style(ui::prose_list_style())
-                        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+                    prose(cx.entity().downgrade(), state)
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
@@ -800,16 +809,22 @@ impl SessionView {
 
     /// Update the turn clock and the prompt in flight; whether live timers
     /// still need ticking.
-    fn refresh_live(&mut self) -> bool {
+    fn refresh_live(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let running = self.transcript.running;
         if running {
-            self.live.turn.get_or_insert(now);
+            // One not seen until now goes on by its clock, and so does a stop
+            // asked for it.
+            let since = self.live.unseen.take().unwrap_or(now);
+            self.live.turn.get_or_insert(since);
         } else {
             self.live.turn = None;
         }
 
         let ready = self.backend.is_ready();
+        if !ready {
+            self.live.unseen = None;
+        }
         let items = &self.transcript.items;
         let dialogs = !self.extension.dialogs.is_empty();
         let live = &mut self.live;
@@ -852,19 +867,23 @@ impl SessionView {
                 !pending.started && (dialogs || pending.acked.is_some_and(|t| t.elapsed() > grace));
             if answered || (pending.started && !running) || idle_command || !ready {
                 self.live.pending = None;
+                self.sync_chrome(cx);
             }
         }
+        // Every way the agent becomes idle passes here, also one that only
+        // the ticker notices.
+        self.sync_models_reload(cx);
         ticker_needed(
             running,
             self.transcript.shells_running(),
-            self.live.pending.is_some(),
+            self.live.unseen.is_some() || self.live.pending.is_some(),
         )
     }
 
     /// Keep a ticker running exactly while something is live. Runs on every
     /// state change (not only on render), so hidden tabs stop ticking too.
     fn sync_live(&mut self, cx: &mut Context<Self>) {
-        if !self.refresh_live() {
+        if !self.refresh_live(cx) {
             self.live.ticker = None;
             self.live.ticking = false;
             return;
@@ -890,11 +909,11 @@ impl SessionView {
     /// (or the prompt in flight resolved); false once nothing is live.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let had_pending = self.live.pending.is_some();
-        let live = self.refresh_live();
+        let live = self.refresh_live(cx);
         self.live.ticks += 1;
         let stamp = label_stamp(
             (self.live.open_spans > 0).then_some(self.live.ticks),
-            self.live.turn.map(|t| t.elapsed()),
+            self.live.turn.or(self.live.unseen).map(|t| t.elapsed()),
             self.live.pending.as_ref().map(|p| p.since.elapsed()),
         );
         if self.live.stamp != Some(stamp) || had_pending != self.live.pending.is_some() {
@@ -1007,6 +1026,8 @@ impl SessionView {
             if idle_tail && self.live.relay.is_none() {
                 tail.push(Tail::Between(count));
             }
+        } else if let Some(offer) = self.star_offer() {
+            tail.push(Tail::Star(offer));
         }
         tail
     }
@@ -1195,7 +1216,7 @@ impl SessionView {
                                 .child(
                                     Icon::new(IconName::KeyRound)
                                         .small()
-                                        .text_color(ui::accent()),
+                                        .text_color(ui::accent_icon_tinted()),
                                 ),
                         )
                         .child(
@@ -1261,7 +1282,7 @@ impl SessionView {
         } else {
             language::text(cx, "session.view.try_again")
         };
-        let (title, body): (String, String) = match &self.backend.status {
+        let (title, mut body): (String, String) = match &self.backend.status {
             BackendStatus::Starting | BackendStatus::Ready(_) => {
                 let label = match (&self.remote, &self.backend.status) {
                     (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
@@ -1286,7 +1307,7 @@ impl SessionView {
                                 .gap_2()
                                 .text_size(rems(13. / 16.))
                                 .text_color(ui::muted())
-                                .child(ui::spinner(Size::Small, ui::accent()))
+                                .child(ui::spinner(Size::Small, ui::accent_icon()))
                                 .child(ui::shimmer(label.clone(), ui::muted(), ui::fg()))
                                 .into_any_element()
                         }))
@@ -1300,6 +1321,12 @@ impl SessionView {
             ),
             BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
+        let mut help = None;
+        if self.agent.is_some() {
+            // Its server has its last words, not this end of the link.
+            body = self.failure(cx).unwrap_or(body);
+            help = self.agent_help(&body, cx);
+        }
         Some(
             ui::card()
                 .mt_6()
@@ -1331,6 +1358,7 @@ impl SessionView {
                         .whitespace_normal()
                         .child(body),
                 )
+                .children(help.map(|help| self.render_agent_help(0, help, cx)))
                 .child(
                     h_flex().child(folder_missing_action("backend-restart", |button| {
                         button
@@ -1542,6 +1570,9 @@ impl SessionView {
                         self.expired_login_card(ix, error, cx)
                             .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
                     );
+                    if let Some(help) = self.agent_help(error, cx) {
+                        column = column.child(self.render_agent_help(ix + 1, help, cx));
+                    }
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
@@ -1612,6 +1643,45 @@ impl SessionView {
                     .into_any_element(),
             },
         }
+    }
+
+    /// What the tab's agent needs, in words, and the button that does it, if
+    /// one can.
+    fn render_agent_help(
+        &self,
+        ix: usize,
+        (need, says): (Need, String),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let does = match need {
+            Need::SignIn => Some((IconName::LogIn, "providers.sign_in")),
+            Need::Install => Some((IconName::Download, "providers.install")),
+            // Nothing the app can do.
+            Need::NormalUser => None,
+        };
+        v_flex()
+            .debug_selector(|| "agent-help".into())
+            .w_full()
+            .gap_2()
+            .text_size(rems(13. / 16.))
+            .text_color(ui::fg())
+            .child(says)
+            .children(does.map(|(icon, label)| {
+                h_flex().child(
+                    div().debug_selector(|| "agent-help-do".into()).child(
+                        ActionButton::new(("agent-help-do", ix))
+                            .primary()
+                            .small()
+                            .icon(Icon::new(icon))
+                            .label(language::text(cx, label))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(agent) = this.agent {
+                                    cx.emit(super::SessionEvent::SignIn(agent))
+                                }
+                            })),
+                    ),
+                )
+            }))
     }
 
     /// In place of the raw refresh error (a stack trace) when a provider's
@@ -2725,7 +2795,8 @@ impl SessionView {
                 // hidden) renders no row at all: no padding, no gap, and a
                 // run of steps flows across it. One that starts a run still
                 // holds the run's line.
-                let visible = assistant_visible(item, self.list.thinking());
+                let visible =
+                    assistant_visible(item, self.list.thinking()) && !self.genui.hides(i, item);
                 if !visible && group.is_none() {
                     return div().into_any_element();
                 }
@@ -2802,6 +2873,7 @@ impl SessionView {
                     div().w_full().px_3().py_2().child(indicator),
                 )
             }
+            Row::Tail(Tail::Star(offer)) => self.star_row(offer, cx).into_any_element(),
             // The column's bottom padding.
             Row::Footer => return div().h(rems(32. / 16.)).into_any_element(),
         };
@@ -2965,6 +3037,12 @@ impl Render for SessionView {
                     .flatten(),
                 |main, line| main.child(line),
             )
+            .when_some(
+                (todo_look == TodoStyle::Island && !surface_open)
+                    .then(|| self.render_todo_strip(rem_size, cx))
+                    .flatten(),
+                |main, strip| main.child(strip),
+            )
             .map(|main| match expanded {
                 Some(surface) => main.child(
                     div()
@@ -2991,6 +3069,7 @@ impl Render for SessionView {
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
                         .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            this.star_activity(window, cx);
                             this.on_user_scroll(cx);
                             this.page_on_scroll(
                                 event.delta.pixel_delta(window.line_height()).y,
@@ -3107,7 +3186,33 @@ impl Render for SessionView {
                 // Bar docks the composer in a strip across the pane, on a
                 // hairline; Prompt adds its status strip along the bottom.
                 let dock = super::input_style::style(cx) == InputStyle::Bar;
-                main.child(
+                // Over the composer, which never yields: in a short pane this
+                // shrinks and scrolls instead.
+                main.children(self.interrupted.then(|| {
+                    let told = language::text(cx, "session.events.interrupted");
+                    h_flex()
+                        .id("turn-interrupted")
+                        .w_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .items_start()
+                        .justify_center()
+                        .px(composer_gutter(narrow))
+                        .pb_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .when_some(super::chat_width::cap(COMPOSER_MAX, cx), |d, max| {
+                                    d.max_w(max)
+                                })
+                                .child(
+                                    notice_card(NoticeLevel::Warning, &told)
+                                        .debug_selector(|| "turn-interrupted".into()),
+                                ),
+                        )
+                }))
+                .child(
                     h_flex()
                         .w_full()
                         // A long dialog can shrink to the pane. Stretch the dock's
@@ -3188,7 +3293,14 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::delete_to_line_end))
             .on_action(cx.listener(Self::clear_composer))
             .capture_action(cx.listener(Self::copy_selection))
-            .capture_key_down(cx.listener(Self::on_dialog_key))
+            .capture_any_mouse_down(
+                cx.listener(|this, _, window, cx| this.star_activity(window, cx)),
+            )
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                this.star_activity(window, cx);
+                this.on_dialog_key(event, window, cx)
+            }))
+            .capture_key_down(cx.listener(Self::on_voice_key_repeat))
             .capture_key_up(cx.listener(Self::on_key_up))
             .relative()
             .size_full()
@@ -3252,51 +3364,7 @@ impl SessionView {
     /// The same layer serves a drag from Finder and one from the file tree
     /// (S12).
     fn render_drop_veil(&self, cx: &App) -> AnyElement {
-        // The veil fades in (`ui::veil`: no travel); the icon and the words
-        // pop in over it, and with reduced motion both are just there.
-        let veil = ui::veil(DROP_VEIL).map_element(|veil| veil.debug_selector(|| DROP_VEIL.into()));
-        let words = ui::pop_in(
-            "drop-veil-words",
-            v_flex()
-                .items_center()
-                .child(
-                    Icon::new(IconName::Inbox)
-                        .with_size(px(44.))
-                        .text_color(ui::petal()),
-                )
-                .child(
-                    div()
-                        .mt(rems(14. / 16.))
-                        .text_size(rems(20. / 16.))
-                        .line_height(rems(28. / 16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ui::fg())
-                        .child(language::text(cx, "session.view.drop_files")),
-                )
-                .child(
-                    div()
-                        .mt(rems(5. / 16.))
-                        .text_size(rems(13. / 16.))
-                        .line_height(rems(19. / 16.))
-                        .text_color(ui::muted())
-                        .child(language::text(cx, "session.view.drop_hint")),
-                ),
-        );
-        div()
-            .absolute()
-            .inset_0()
-            .child(veil)
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .pb(rems(8. / 16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(words),
-            )
+        attach::drop_veil(cx)
             // The composer's orbit and the conversation's indicators draw on
             // their own layer over this view: hidden while the veil is up.
             .child(self.live_slots.cover())
@@ -3504,7 +3572,9 @@ fn card_spec(item: &Item, cx: &App) -> Option<CardSpec> {
                 "read" | "edit" | "write" => {
                     language_for_path(arg("path").unwrap_or_default()).map(SharedString::from)
                 }
-                n if n.starts_with("subagent") => arg("agent").map(|a| a.to_string().into()),
+                n if n.starts_with("subagent") => {
+                    arg("agent").map(|a| gentle_core::command_center::shown_agent(a).into())
+                }
                 _ => None,
             };
             let title = match arg("description") {
@@ -3617,7 +3687,7 @@ fn step_tone(icon: IconName) -> Hsla {
         IconName::FileText | IconName::Search | IconName::Folder => ui::info(),
         IconName::FilePen => ui::teal(),
         IconName::Users => ui::purple(),
-        IconName::Globe => ui::accent(),
+        IconName::Globe => ui::accent_icon(),
         _ => ui::muted(),
     }
 }
@@ -4185,6 +4255,18 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
 }
 
 /// The original native header remains in nested blocks and fallback views.
+/// What a session said, as Markdown: its links and the copy button of its code
+/// do the same wherever it is drawn. The link's menu is
+/// [`SessionView::render_link_menu`].
+pub(crate) fn prose(view: WeakEntity<SessionView>, state: &Entity<TextViewState>) -> TextView {
+    TextView::new(state)
+        .selectable(true)
+        .on_link_click(links::on_link_click(view))
+        .style(ui::prose_style())
+        .list_style(ui::prose_list_style())
+        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+}
+
 fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
     use gpui_kit::component::WindowExt as _;
     let code = block.code();
